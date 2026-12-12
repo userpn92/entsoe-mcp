@@ -17,6 +17,8 @@ async def test_server_runs_over_stdio(tmp_path):
         tools = {t.name for t in (await client.list_tools()).tools}
         assert "day_ahead_prices" in tools
         result = await client.call_tool("list_zones", {})
+        prices = await client.call_tool("day_ahead_prices", {"zone": "GR", "date": "2026-01-15"})
+    assert not prices.is_error and json.loads(prices.content[0].text)["prices"]
     assert not result.is_error
     assert "GR" in result.content[0].text
     assert (tmp_path / "a.jsonl").exists()

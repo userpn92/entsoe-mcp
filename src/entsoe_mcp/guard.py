@@ -1,12 +1,14 @@
 """Cross-cutting controls for tool calls: an audit log and a rate limit.
 
 The audit log records which tool was called with which arguments, whether it worked and
-how long it took. It never records returned data or credentials."""
+how long it took. It never records returned data, and it strips the API key and bounds the length of what it
+keeps. That is a best-effort control, not a guarantee against every possible leak."""
 from __future__ import annotations
 
 import functools
 import json
 import os
+import re
 import threading
 import time
 from collections import deque
@@ -17,6 +19,21 @@ from typing import Callable
 from mcp.server.mcpserver.exceptions import ToolError
 
 from .errors import RateLimitExceeded, UpstreamError
+
+
+def _clean(text: str, limit: int = 300) -> str:
+    """Make a string safe to keep in the log: no key, bounded length."""
+    return re.sub(r"securityToken=[^&\s'\"]+", "securityToken=***", text)[:limit]
+
+
+def _clean_args(value):
+    if isinstance(value, str):
+        return _clean(value, 100)
+    if isinstance(value, dict):
+        return {str(k)[:40]: _clean_args(v) for k, v in list(value.items())[:10]}
+    if isinstance(value, (list, tuple)):
+        return [_clean_args(v) for v in value[:10]]
+    return value if isinstance(value, (int, float, bool, type(None))) else _clean(repr(value), 100)
 
 
 def default_audit_path() -> Path:
@@ -54,16 +71,16 @@ def guarded(tool: str, limiter: RateLimiter, audit_path: Callable[[], Path]):
                 return fn(*args, **kwargs)
             except (ValueError, UpstreamError, RateLimitExceeded) as e:
                 # input mistakes, upstream failures and the rate limit: tell the agent why
-                status, error = "error", f"{type(e).__name__}: {e}"
+                status, error = "error", _clean(f"{type(e).__name__}: {e}")
                 raise ToolError(str(e)) from None
             except Exception as e:
                 # unexpected: logged here, reported to the client only as a generic failure
-                status, error = "error", f"{type(e).__name__}: {e}"
+                status, error = "error", _clean(f"{type(e).__name__}: {e}")
                 raise
             finally:
                 _write(audit_path(), {
                     "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                    "tool": tool, "args": kwargs or list(args), "status": status,
+                    "tool": tool, "args": _clean_args(kwargs or list(args)), "status": status,
                     "error": error,
                     "duration_ms": round((time.monotonic() - started) * 1000)})
         return wrapper

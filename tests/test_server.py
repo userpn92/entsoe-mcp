@@ -51,7 +51,7 @@ async def test_price_summary_and_spread_agree_with_the_data(audit):
     _, summary = await call(server, "price_summary",
                             {"zone": "GR", "start_date": "2026-01-05", "end_date": "2026-01-18"})
     assert summary["points"] == 14 * 24
-    assert summary["min"] <= summary["median"] <= summary["max"]
+    assert summary["min"] <= summary["median_of_points"] <= summary["max"]
     _, spread = await call(server, "daily_spread",
                            {"zone": "GR", "start_date": "2026-01-05", "end_date": "2026-01-18"})
     assert len(spread["days"]) == 14
@@ -96,3 +96,35 @@ async def test_rate_limit_blocks_the_call_after_the_limit(audit):
     assert not (await call(server, "day_ahead_prices", args))[0]
     is_error, text = await call(server, "day_ahead_prices", args)
     assert is_error and "rate limit exceeded" in text
+
+
+async def test_day_reports_completeness_and_summary_is_time_weighted(audit):
+    err, out = await call(make_server(audit), "day_ahead_prices", {"zone": "GR", "date": "2026-01-15"})
+    assert not err and out["complete"] and out["expected_points"] == len(out["prices"])
+    err, summ = await call(make_server(audit), "price_summary",
+                           {"zone": "GR", "start_date": "2026-01-15", "end_date": "2026-01-15"})
+    assert not err and summ["mixed_resolution"] is False
+
+
+def test_summary_of_one_point_and_of_mixed_steps():
+    import pandas as pd
+    from entsoe_mcp.server import summarise
+    one = pd.Series([5.0], index=pd.DatetimeIndex(["2026-01-01T00:00Z"]))
+    assert summarise(one)["mean"] == 5.0
+    idx = pd.DatetimeIndex(["2026-01-01T00:00Z", "2026-01-01T01:00Z", "2026-01-01T01:15Z"])
+    s = summarise(pd.Series([0.0, 10.0, 10.0], index=idx))
+    assert s["mixed_resolution"] is True and s["mean"] == round(10 * 0.5 / 1.5, 2)
+
+
+def test_audit_log_strips_the_key_and_bounds_args(tmp_path):
+    from entsoe_mcp.guard import RateLimiter, guarded
+    path = tmp_path / "a.jsonl"
+
+    @guarded("t", RateLimiter(10), lambda: path)
+    def boom(x):
+        raise ValueError("https://x/api?securityToken=SECRET&a=1")
+
+    with pytest.raises(Exception):
+        boom(x="y" * 5000)
+    line = path.read_text()
+    assert "SECRET" not in line and len(line) < 1000

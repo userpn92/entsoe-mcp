@@ -15,6 +15,8 @@ from .zones import Zone
 API_URL = "https://web-api.tp.entsoe.eu/api"
 STEP = {"PT15M": pd.Timedelta(minutes=15), "PT30M": pd.Timedelta(minutes=30),
         "PT60M": pd.Timedelta(hours=1)}
+MAX_RESPONSE_BYTES = 20_000_000
+MAX_RETRY_AFTER = 60
 
 
 class PriceSource(Protocol):
@@ -50,9 +52,11 @@ class CsvSource:
 
 
 def parse_a44(xml_bytes: bytes) -> pd.Series:
-    """Prices indexed by UTC start time at native resolution.
+    """Prices indexed by UTC start time, each point at the resolution of its own period.
 
-    Points left out of a period (curve type A03) carry the last price forward."""
+    Only a series declared as curve type A03 (variable block) carries the last price forward over
+    positions it leaves out. In any other series a missing position stays missing, so a gap in
+    the data shows up as a gap and is never filled in silently."""
     root = ET.fromstring(xml_bytes)
     for el in root.iter():
         if "}" in el.tag:
@@ -61,18 +65,25 @@ def parse_a44(xml_bytes: bytes) -> pd.Series:
         raise LookupError(root.findtext(".//Reason/text") or "no data")
 
     values: dict[pd.Timestamp, float] = {}
-    for period in root.iter("Period"):
-        start = pd.Timestamp(period.findtext("timeInterval/start"))
-        end = pd.Timestamp(period.findtext("timeInterval/end"))
-        step = STEP[period.findtext("resolution")]
-        n = int((end - start) / step)
-        points = {int(p.findtext("position")): float(p.findtext("price.amount"))
-                  for p in period.iter("Point")}
-        last = None
-        for pos in range(1, n + 1):
-            last = points.get(pos, last)
-            if last is not None:
-                values.setdefault(start + (pos - 1) * step, last)
+    for series in root.iter("TimeSeries"):
+        carry = series.findtext("curveType") == "A03"
+        for period in series.iter("Period"):
+            code = period.findtext("resolution")
+            if code not in STEP:
+                raise UpstreamError(f"ENTSO-E sent an unsupported resolution ({code})")
+            start = pd.Timestamp(period.findtext("timeInterval/start"))
+            end = pd.Timestamp(period.findtext("timeInterval/end"))
+            step = STEP[code]
+            n = int((end - start) / step)
+            points = {int(p.findtext("position")): float(p.findtext("price.amount"))
+                      for p in period.iter("Point")}
+            last = None
+            for pos in range(1, n + 1):
+                if pos in points:
+                    last = points[pos]
+                    values.setdefault(start + (pos - 1) * step, last)
+                elif carry and last is not None:
+                    values.setdefault(start + (pos - 1) * step, last)
     return pd.Series(values, dtype=float).sort_index()
 
 
@@ -84,23 +95,40 @@ class EntsoeSource:
         self._tries = tries
         self._pause = pause
 
-    def _get(self, params: dict) -> requests.Response:
+    def _get(self, params: dict) -> bytes:
         last = "no attempt"
         for attempt in range(self._tries):
+            wait = self._pause * 2 ** attempt
             try:
-                r = requests.get(API_URL, params=params, timeout=30)
-            except (requests.ConnectionError, requests.Timeout) as e:
-                last = type(e).__name__
+                r = requests.get(API_URL, params=params, timeout=30, stream=True)
+            except requests.RequestException as e:
+                last = type(e).__name__          # the exception text can hold the URL and key
             else:
-                if r.status_code < 500:
-                    if r.status_code >= 400:
+                try:
+                    if r.status_code == 429 or r.status_code >= 500:
+                        last = f"HTTP {r.status_code}"
+                        retry_after = (getattr(r, "headers", None) or {}).get("Retry-After", "")
+                        if retry_after.isdigit():
+                            wait = min(int(retry_after), MAX_RETRY_AFTER)
+                    elif r.status_code >= 400:
                         raise UpstreamError(f"ENTSO-E rejected the request (HTTP {r.status_code})")
-                    return r
-                last = f"HTTP {r.status_code}"
+                    else:
+                        return self._read(r)
+                finally:
+                    r.close()
             if attempt < self._tries - 1:
-                time.sleep(self._pause * 2 ** attempt)
+                time.sleep(wait)
         # the error text never carries the request URL, which holds the key
         raise UpstreamError(f"ENTSO-E request failed after {self._tries} tries ({last})")
+
+    @staticmethod
+    def _read(r) -> bytes:
+        body = bytearray()
+        for chunk in r.iter_content(65536):
+            body += chunk
+            if len(body) > MAX_RESPONSE_BYTES:
+                raise UpstreamError("ENTSO-E response is larger than the allowed size")
+        return bytes(body)
 
     def prices(self, key: str, zone: Zone, start: date, end: date) -> pd.Series:
         lo, hi = local_window(zone, start, end)
@@ -109,9 +137,12 @@ class EntsoeSource:
                   "periodStart": lo.tz_convert("UTC").strftime("%Y%m%d%H%M"),
                   "periodEnd": hi.tz_convert("UTC").strftime("%Y%m%d%H%M")}
         try:
-            s = parse_a44(self._get(params).content)
+            s = parse_a44(self._get(params))
         except LookupError:
             return pd.Series(dtype=float)
+        except (ET.ParseError, ValueError, TypeError, AttributeError) as e:
+            raise UpstreamError(f"ENTSO-E sent a response that could not be read "
+                                f"({type(e).__name__})") from None
         if s.empty:
             return s
         s = s[(s.index >= lo) & (s.index < hi)]

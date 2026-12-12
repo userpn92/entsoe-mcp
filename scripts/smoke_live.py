@@ -29,7 +29,10 @@ async def main(zone: str) -> int:
     out = json.loads(result.content[0].text)
     n, res = len(out["prices"]), out["resolution_minutes"]
     print(f"{zone} {day}: {n} prices at {res} minute resolution, first {out['prices'][0]}")
-    return 0 if n >= 23 else 1
+    ok = out["complete"] and n == out["expected_points"]
+    if not ok:
+        print(f"INCOMPLETE: {n} points, {out['expected_points']} expected")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

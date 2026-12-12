@@ -14,7 +14,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
 from .guard import RateLimiter, default_audit_path, guarded
-from .sources import CsvSource, EntsoeSource, PriceSource
+from .sources import CsvSource, EntsoeSource, PriceSource, local_window
 from .zones import ZONES, Zone, resolve
 
 MAX_DAYS = 62
@@ -45,8 +45,20 @@ def check_range(start: date, end: date, zone: Zone, today: date) -> None:
                          "are not published further ahead")
 
 
+def step_minutes(s: pd.Series) -> pd.Series:
+    """The length in minutes of each point: the gap to the next one, the last repeats."""
+    gaps = s.index.to_series().diff().shift(-1)
+    gaps.iloc[-1] = gaps.iloc[-2] if len(s) > 1 else pd.Timedelta(minutes=60)
+    return gaps.dt.total_seconds() / 60
+
+
 def resolution_minutes(s: pd.Series) -> int:
-    return int(s.index.to_series().diff().dropna().median().total_seconds() // 60)
+    """The most common step. See `mixed_resolution` when a range spans a change."""
+    return int(step_minutes(s).mode().iloc[0])
+
+
+def mixed_resolution(s: pd.Series) -> bool:
+    return step_minutes(s).nunique() > 1
 
 
 def records(s: pd.Series) -> list[dict]:
@@ -55,11 +67,16 @@ def records(s: pd.Series) -> list[dict]:
 
 
 def summarise(s: pd.Series) -> dict:
-    step_hours = resolution_minutes(s) / 60
-    return {"resolution_minutes": resolution_minutes(s), "points": int(len(s)),
-            "mean": round(float(s.mean()), 2), "median": round(float(s.median()), 2),
-            "min": round(float(s.min()), 2), "max": round(float(s.max()), 2),
-            "hours_at_or_below_zero": round(float((s <= 0).sum() * step_hours), 2)}
+    """Time-weighted mean and hours at or below zero, so a range that mixes hourly and
+    quarter-hourly data is not skewed toward the finer part."""
+    hours = step_minutes(s) / 60
+    out = {"resolution_minutes": resolution_minutes(s), "mixed_resolution": mixed_resolution(s),
+           "points": int(len(s)),
+           "mean": round(float((s * hours).sum() / hours.sum()), 2),
+           "median_of_points": round(float(s.median()), 2),
+           "min": round(float(s.min()), 2), "max": round(float(s.max()), 2),
+           "hours_at_or_below_zero": round(float(hours[s <= 0].sum()), 2)}
+    return out
 
 
 def default_source() -> PriceSource:
@@ -113,7 +130,11 @@ def build_server(source: PriceSource | None = None, *, limiter: RateLimiter | No
         date: the local day, ISO format such as 2026-01-15.
         """
         key, z, s = load(zone, date, date)
+        lo, hi = local_window(z, parse_day(date), parse_day(date))
+        expected = int((hi - lo) / pd.Timedelta(minutes=resolution_minutes(s)))
         return {"zone": key, "date": date, "resolution_minutes": resolution_minutes(s),
+                "mixed_resolution": mixed_resolution(s), "expected_points": expected,
+                "complete": len(s) == expected and not mixed_resolution(s),
                 "prices": records(s)}
 
     @mcp.tool(annotations=READ_ONLY)
@@ -141,7 +162,7 @@ def build_server(source: PriceSource | None = None, *, limiter: RateLimiter | No
                  "spread": round(float(g.max() - g.min()), 2)} for d, g in by_day]
         mean_spread = round(sum(d["spread"] for d in days) / len(days), 2)
         return {"zone": key, "resolution_minutes": resolution_minutes(s),
-                "mean_spread": mean_spread, "days": days}
+                "mixed_resolution": mixed_resolution(s), "mean_spread": mean_spread, "days": days}
 
     return mcp
 

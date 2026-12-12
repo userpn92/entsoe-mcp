@@ -13,7 +13,7 @@ exposes.
 |---|---|
 | `list_zones` | The zones the server will query: GR, BG, DE_LU, FR, ES, NL, AT |
 | `day_ahead_prices(zone, date)` | Every price of one local day, at the market's native resolution |
-| `price_summary(zone, start_date, end_date)` | Mean, median, minimum, maximum and hours at or below zero |
+| `price_summary(zone, start_date, end_date)` | Time-weighted mean, median of points, minimum, maximum and hours at or below zero |
 | `daily_spread(zone, start_date, end_date)` | Highest minus lowest price of each day, and the mean spread |
 
 Prices are EUR/MWh. Days are local market days of the zone. Greece is hourly before and
@@ -30,7 +30,8 @@ quarter-hourly after 1 October 2025, and every response states its resolution.
   `ENTSOE_MCP_RATE_LIMIT`.
 - **Audit log.** Every call appends one JSON line with time, tool, arguments, outcome and
   duration to `~/.entsoe-mcp/audit.jsonl`, or to the path in `ENTSOE_MCP_AUDIT_LOG`. It
-  does not record returned prices or credentials.
+  does not record returned prices. Arguments and error text are length-bounded and the API
+  key is stripped from them, on a best-effort basis.
 - **Errors the agent can act on.** Input mistakes, upstream failures and rate limiting are
   reported with their reason. Anything unexpected is reported only as a generic failure,
   with the details kept on the server.
